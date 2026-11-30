@@ -1,15 +1,21 @@
 import os
+import shutil
 import zipfile
 
 if not os.path.exists("silhuetas") and os.path.exists("silhuetas.zip"):
     with zipfile.ZipFile("silhuetas.zip", "r") as z:
-        z.extractall(".")
-import json
-import cv2
-import numpy as np
-import streamlit as st
-from PIL import Image
+        z.extractall("_tmp_silhuetas")
 
+    os.makedirs("silhuetas", exist_ok=True)
+    for raiz, _, arquivos in os.walk("_tmp_silhuetas"):
+        for arq in arquivos:
+            if arq.lower().endswith(".png"):
+                origem = os.path.join(raiz, arq)
+                destino = os.path.join("silhuetas", arq)
+                if not os.path.exists(destino):
+                    shutil.move(origem, destino)
+
+    shutil.rmtree("_tmp_silhuetas", ignore_errors=True
 st.set_page_config(page_title="Identificador de Perfis - Perfisud", layout="wide")
 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
