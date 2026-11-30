@@ -15,7 +15,7 @@ if not os.path.exists("silhuetas") and os.path.exists("silhuetas.zip"):
                 if not os.path.exists(destino):
                     shutil.move(origem, destino)
 
-    shutil.rmtree("_tmp_silhuetas", ignore_errors=True
+    shutil.rmtree("_tmp_silhuetas", ignore_errors=True)
 st.set_page_config(page_title="Identificador de Perfis - Perfisud", layout="wide")
 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
