@@ -1,4 +1,9 @@
 import os
+import zipfile
+
+if not os.path.exists("silhuetas") and os.path.exists("silhuetas.zip"):
+    with zipfile.ZipFile("silhuetas.zip", "r") as z:
+        z.extractall(".")
 import json
 import cv2
 import numpy as np
