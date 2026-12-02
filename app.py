@@ -2,17 +2,17 @@ import json
 import os
 import shutil
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import streamlit as st
 from PIL import Image
 
-PASTA_SILHUETAS = "silhuetas"
-ARQUIVO_ZIP = "silhuetas.zip"
-ARQUIVO_CATALOGO = "catalogo.json"
-PASTA_TEMP = "_tmp_silhuetas"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_JSON = os.path.join(BASE_DIR, "catalogo.json")
+PASTA_SILHUETAS = os.path.join(BASE_DIR, "silhuetas")
+ARQUIVO_ZIP = os.path.join(BASE_DIR, "silhuetas.zip")
+PASTA_TEMP = os.path.join(BASE_DIR, "_tmp_silhuetas")
 
 
 def preparar_silhuetas_zip() -> None:
@@ -46,463 +46,306 @@ preparar_silhuetas_zip()
 st.set_page_config(
     page_title="Identificador de Perfis - Perfisud",
     layout="wide",
+    page_icon="🔧",
 )
 
 
-def resolver_caminho_imagem(entrada_caminho: Any) -> Optional[str]:
-    """Resolve o caminho de uma silhueta a partir de strings variadas no JSON."""
-    if not entrada_caminho:
-        return None
+def resolver_caminho_imagem(caminho_raw: str) -> str:
+    """Resolve o caminho da imagem tanto em execução local quanto na nuvem."""
+    if not caminho_raw:
+        return ""
 
-    bruto = str(entrada_caminho).strip().replace("\\", "/")
+    limpo = str(caminho_raw).strip().replace("\\", "/")
     candidatos = [
-        bruto,
-        os.path.normpath(bruto),
-        os.path.join(PASTA_SILHUETAS, os.path.basename(bruto)),
+        limpo,
+        os.path.join(BASE_DIR, limpo),
+        os.path.join(PASTA_SILHUETAS, os.path.basename(limpo)),
     ]
 
     for cand in candidatos:
         if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
             return cand
 
-    return None
+    return ""
 
 
-def extrair_codigo_e_pagina(item: Dict[str, Any], caminho_img: str) -> Tuple[str, str]:
-    """Extrai código do perfil e página de forma tolerante ao esquema do JSON."""
-    possiveis_codigos = [
-        item.get("codigo"),
-        item.get("code"),
-        item.get("perfil"),
-        item.get("referencia"),
-        item.get("id"),
-    ]
-    codigo = next((str(v).strip() for v in possiveis_codigos if v), "")
+def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
+    """
+    Extrai o contorno externo da peça (evita pegar só o buraco interno).
+    """
+    blur = cv2.GaussianBlur(img_gray, (5, 5), 0)
 
-    possiveis_paginas = [
-        item.get("pagina"),
-        item.get("page"),
-        item.get("p"),
-    ]
-    pagina = next((str(v).strip() for v in possiveis_paginas if v is not None and str(v).strip() != ""), "")
-
-    base = os.path.splitext(os.path.basename(caminho_img))[0]
-    if not codigo:
-        codigo = base.split("_")[0] if "_" in base else base
-    if not pagina and "_p" in base:
-        try:
-            parte_p = base.split("_p", 1)[1]
-            pagina = parte_p.split("_", 1)[0]
-        except Exception:
-            pagina = ""
-
-    return codigo, pagina
-
-
-def ler_imagem_rgb(caminho_ou_bytes: Any) -> Optional[np.ndarray]:
-    """Carrega imagem em RGB a partir de caminho em disco ou buffer/PIL/array."""
-    if caminho_ou_bytes is None:
-        return None
-
-    if isinstance(caminho_ou_bytes, str):
-        img_bgr = cv2.imread(caminho_ou_bytes, cv2.IMREAD_COLOR)
-        if img_bgr is None:
-            return None
-        return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-
-    if isinstance(caminho_ou_bytes, Image.Image):
-        return np.array(caminho_ou_bytes.convert("RGB"))
-
-    if isinstance(caminho_ou_bytes, np.ndarray):
-        if caminho_ou_bytes.ndim == 2:
-            return cv2.cvtColor(caminho_ou_bytes, cv2.COLOR_GRAY2RGB)
-        if caminho_ou_bytes.shape[2] == 4:
-            return cv2.cvtColor(caminho_ou_bytes, cv2.COLOR_RGBA2RGB)
-        return caminho_ou_bytes.copy()
-
-    try:
-        pil_img = Image.open(caminho_ou_bytes).convert("RGB")
-        return np.array(pil_img)
-    except Exception:
-        return None
-
-
-def gerar_mascara_perfil(
-    img_rgb: np.ndarray,
-    fundo_escuro: bool = False,
-    sensibilidade: int = 128,
-    fechar_linhas: bool = True,
-) -> np.ndarray:
-    """Gera máscara binária com o perfil em branco (255) sobre fundo preto (0)."""
-    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-
-    if fundo_escuro:
-        _, mask = cv2.threshold(blur, sensibilidade, 255, cv2.THRESH_BINARY)
+    if inverter:
+        thresh = cv2.adaptiveThreshold(
+            blur,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            51,
+            8,
+        )
     else:
-        _, mask = cv2.threshold(blur, sensibilidade, 255, cv2.THRESH_BINARY_INV)
+        thresh = cv2.adaptiveThreshold(
+            blur,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            51,
+            8,
+        )
 
-    if fechar_linhas:
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    # Fecha pequenas falhas
+    kernel = np.ones((5, 5), np.uint8)
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
 
-    return mask
+    # Pega apenas contornos externos
+    contornos, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-
-def extrair_contorno_principal(
-    mask: np.ndarray,
-    margem_px: int = 24,
-    tamanho_alvo: int = 256,
-) -> Optional[Dict[str, Any]]:
-    """Extrai o maior contorno válido e normaliza em quadro centralizado com margem."""
-    contornos, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contornos:
-        contornos, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    if not contornos:
-        return None
+        return None, thresh
 
-    h_img, w_img = mask.shape[:2]
-    area_total = float(max(h_img * w_img, 1))
+    maior = max(contornos, key=cv2.contourArea)
 
-    # Filtra contornos microscópicos e quadros colados exatamente na borda inteira
-    candidatos = []
-    for cnt in contornos:
-        area = cv2.contourArea(cnt)
-        if area < 25.0:
-            continue
-        x, y, w, h = cv2.boundingRect(cnt)
-        if w <= 2 or h <= 2:
-            continue
-        if w >= w_img * 0.98 and h >= h_img * 0.98:
-            continue
-        candidatos.append((area, cnt, (x, y, w, h)))
+    # Ignora contornos muito pequenos
+    if cv2.contourArea(maior) < 200:
+        return None, thresh
 
-    if not candidatos:
-        candidatos = [
-            (cv2.contourArea(c), c, cv2.boundingRect(c))
-            for c in contornos
-            if cv2.contourArea(c) > 5.0
-        ]
-    if not candidatos:
-        return None
+    # Preenche a silhueta e centraliza em quadro fixo com margem
+    if preencher:
+        h, w = thresh.shape
+        mascara = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(mascara, [maior], -1, 255, thickness=-1)
 
-    candidatos.sort(key=lambda item: item[0], reverse=True)
-    area_raw, contorno_raw, (bx, by, bw, bh) = candidatos[0]
+        contornos2, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contornos2:
+            maior = max(contornos2, key=cv2.contourArea)
 
-    recorte = mask[by : by + bh, bx : bx + bw]
-    recorte_bordado = cv2.copyMakeBorder(
-        recorte,
-        margem_px,
-        margem_px,
-        margem_px,
-        margem_px,
-        borderType=cv2.BORDER_CONSTANT,
-        value=0,
-    )
+    return maior, thresh
 
-    h_b, w_b = recorte_bordado.shape[:2]
-    escala = (tamanho_alvo - 2 * margem_px) / float(max(w_b, h_b, 1))
-    novo_w = max(1, int(round(w_b * escala)))
-    novo_h = max(1, int(round(h_b * escala)))
 
-    redimensionada = cv2.resize(recorte_bordado, (novo_w, novo_h), interpolation=cv2.INTER_NEAREST)
-    canvas = np.zeros((tamanho_alvo, tamanho_alvo), dtype=np.uint8)
-    off_x = (tamanho_alvo - novo_w) // 2
-    off_y = (tamanho_alvo - novo_h) // 2
-    canvas[off_y : off_y + novo_h, off_x : off_x + novo_w] = redimensionada
+def normalizar_contorno(contorno, tamanho=250):
+    """Redimensiona e centraliza o contorno em um quadro padrão."""
+    if contorno is None or len(contorno) < 5:
+        return contorno, 0.0
 
-    contornos_norm, _ = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contornos_norm:
-        return None
-    contorno_norm = max(contornos_norm, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(contorno)
+    if w <= 0 or h <= 0:
+        return contorno, 0.0
 
+    margem = 20
+    util = max(tamanho - 2 * margem, 1)
+    escala = util / float(max(w, h))
+
+    pts = contorno.astype(np.float32).copy()
+    pts[:, 0, 0] = (pts[:, 0, 0] - x) * escala + margem
+    pts[:, 0, 1] = (pts[:, 0, 1] - y) * escala + margem
+
+    contorno_norm = pts.astype(np.int32)
     area_norm = float(cv2.contourArea(contorno_norm))
-    bbox_area_norm = float(max(novo_w * novo_h, 1))
-    aspect_ratio = float(bw) / float(max(bh, 1))
-    area_relativa = area_raw / area_total
-    preenchimento_bbox = area_norm / bbox_area_norm
-
-    return {
-        "contorno": contorno_norm,
-        "area_norm": area_norm,
-        "aspect_ratio": aspect_ratio,
-        "area_relativa": area_relativa,
-        "preenchimento_bbox": preenchimento_bbox,
-        "bbox": (bx, by, bw, bh),
-        "canvas": canvas,
-    }
+    return contorno_norm, area_norm
 
 
-@st.cache_data(show_spinner="Carregando catálogo e processando silhuetas...")
-def carregar_base_catalogo(
-    caminho_catalogo: str,
-    pasta_silhuetas: str,
-    assinatura_estado: Tuple[int, float],
-) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Lê catalogo.json e pré-calcula geometria das silhuetas válidas."""
-    avisos: List[str] = []
+@st.cache_data
+def carregar_banco(assinatura_estado):
+    if not os.path.exists(ARQUIVO_JSON):
+        return []
 
-    if not os.path.isfile(caminho_catalogo):
-        return [], [f"Arquivo '{caminho_catalogo}' não encontrado na raiz do projeto."]
-
-    try:
-        with open(caminho_catalogo, "r", encoding="utf-8") as f:
-            dados = json.load(f)
-    except Exception as exc:
-        return [], [f"Erro ao ler '{caminho_catalogo}': {exc}"]
+    with open(ARQUIVO_JSON, "r", encoding="utf-8") as f:
+        dados = json.load(f)
 
     if isinstance(dados, dict):
-        itens_brutos = dados.get("perfis") or dados.get("itens") or dados.get("catalogo") or []
+        itens = dados.get("perfis") or dados.get("itens") or dados.get("catalogo") or []
     elif isinstance(dados, list):
-        itens_brutos = dados
+        itens = dados
     else:
-        return [], [f"Formato inesperado em '{caminho_catalogo}'."]
+        return []
 
-    if not itens_brutos:
-        return [], [f"Nenhum registro encontrado dentro de '{caminho_catalogo}'."]
-
-    base_pronta: List[Dict[str, Any]] = []
-    ausentes = 0
-
-    for idx, item in enumerate(itens_brutos):
+    banco_processado = []
+    for item in itens:
         if not isinstance(item, dict):
             continue
 
-        campo_img = (
-            item.get("silhueta")
-            or item.get("imagem")
+        caminho_raw = (
+            item.get("imagem")
+            or item.get("silhueta")
             or item.get("arquivo")
             or item.get("caminho")
-            or item.get("path")
-            or item.get("img")
-        )
-        caminho_resolvido = resolver_caminho_imagem(campo_img)
-
-        if not caminho_resolvido:
-            ausentes += 1
-            continue
-
-        img_rgb = ler_imagem_rgb(caminho_resolvido)
-        if img_rgb is None:
-            continue
-
-        # Silhuetas do catálogo costumam ter desenho escuro em fundo claro
-        mascara = gerar_mascara_perfil(img_rgb, fundo_escuro=False, sensibilidade=180, fechar_linhas=True)
-        feat = extrair_contorno_principal(mascara)
-        if feat is None:
-            mascara_alt = gerar_mascara_perfil(img_rgb, fundo_escuro=True, sensibilidade=80, fechar_linhas=True)
-            feat = extrair_contorno_principal(mascara_alt)
-        if feat is None:
-            continue
-
-        codigo, pagina = extrair_codigo_e_pagina(item, caminho_resolvido)
-        descricao = str(
-            item.get("descricao")
-            or item.get("nome")
-            or item.get("linha")
-            or item.get("familia")
             or ""
-        ).strip()
-
-        base_pronta.append(
-            {
-                "indice": idx,
-                "codigo": codigo,
-                "pagina": pagina,
-                "descricao": descricao,
-                "caminho_imagem": caminho_resolvido,
-                "contorno": feat["contorno"],
-                "aspect_ratio": feat["aspect_ratio"],
-                "area_relativa": feat["area_relativa"],
-                "preenchimento_bbox": feat["preenchimento_bbox"],
-                "canvas": feat["canvas"],
-                "bruto": item,
-            }
         )
+        caminho = resolver_caminho_imagem(caminho_raw)
+        if not caminho:
+            continue
 
-    if not base_pronta:
-        avisos.append(
-            f"Nenhuma imagem válida encontrada em '{pasta_silhuetas}/' para os itens de '{caminho_catalogo}'."
-        )
-    elif ausentes > 0:
-        avisos.append(
-            f"{len(base_pronta)} perfis carregados ({ausentes} registros sem imagem correspondente em '{pasta_silhuetas}/')."
-        )
+        img = cv2.imread(caminho, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            continue
 
-    return base_pronta, avisos
+        contorno, _ = extrair_maior_contorno(img, inverter=True, preencher=True)
+        if contorno is None:
+            continue
+
+        _, (w, h), _ = cv2.minAreaRect(contorno)
+        razao = max(w, h) / (min(w, h) + 1e-5)
+        contorno_norm, area_norm = normalizar_contorno(contorno)
+
+        item_proc = dict(item)
+        item_proc["imagem_resolvida"] = caminho
+        item_proc["contorno"] = contorno
+        item_proc["contorno_norm"] = contorno_norm
+        item_proc["area_norm"] = area_norm
+        item_proc["razao_aspecto"] = razao
+        banco_processado.append(item_proc)
+
+    return banco_processado
 
 
-def calcular_similaridade(
-    entrada_feat: Dict[str, Any],
-    candidato: Dict[str, Any],
-) -> Dict[str, float]:
-    """Calcula score combinado (menor = mais parecido) via matchShapes, proporção e área."""
-    shape_dist = float(
-        cv2.matchShapes(
-            entrada_feat["contorno"],
-            candidato["contorno"],
-            cv2.CONTOURS_MATCH_I1,
-            0.0,
-        )
+# ====================== INTERFACE ======================
+
+st.title("Identificador Visual de Perfis — Perfisud")
+
+qtd_png = 0
+if os.path.isdir(PASTA_SILHUETAS):
+    qtd_png = sum(1 for f in os.listdir(PASTA_SILHUETAS) if f.lower().endswith(".png"))
+mtime_json = os.path.getmtime(ARQUIVO_JSON) if os.path.isfile(ARQUIVO_JSON) else 0.0
+
+banco = carregar_banco((qtd_png, mtime_json))
+
+if not banco:
+    st.error("Não encontrei o arquivo `catalogo.json` ou as imagens. Verifique se está tudo na pasta certa.")
+    st.stop()
+
+st.caption(f"Banco carregado com **{len(banco)}** desenhos de perfis.")
+
+with st.sidebar:
+    st.header("Ajustes")
+
+    linhas_disponiveis = ["TODAS"] + sorted(list({str(item.get("linha", "Sem linha")) for item in banco}))
+    linha_filtro = st.selectbox("Filtrar por Linha", linhas_disponiveis)
+
+    modo_fundo = st.radio(
+        "Tipo de fundo da foto:",
+        ["Perfil escuro / fundo claro", "Perfil claro / fundo escuro"],
+        index=0,
     )
+    inverter_foto = modo_fundo.startswith("Perfil escuro")
 
-    ar_in = max(entrada_feat["aspect_ratio"], 1e-4)
-    ar_ref = max(candidato["aspect_ratio"], 1e-4)
-    diff_aspecto = abs(ar_in - ar_ref) / max(ar_in, ar_ref)
+    qtd_resultados = st.slider("Quantos resultados mostrar", 3, 10, 5)
 
-    area_in = max(entrada_feat["area_relativa"], 1e-4)
-    area_ref = max(candidato["area_relativa"], 1e-4)
-    diff_area = abs(area_in - area_ref) / max(area_in, area_ref)
+aba_camera, aba_busca = st.tabs(["Identificar por Foto", "Busca por Código"])
 
-    score_total = (shape_dist * 1.0) + (diff_aspecto * 0.45) + (diff_area * 0.25)
+# ====================== ABA DE FOTO ======================
+with aba_camera:
+    col1, col2 = st.columns(2)
 
-    return {
-        "score": score_total,
-        "match_shapes": shape_dist,
-        "diff_aspecto": diff_aspecto,
-        "diff_area": diff_area,
-    }
+    with col1:
+        fonte = st.radio("Origem da imagem:", ["Câmera", "Enviar arquivo"], horizontal=True)
 
-
-def desenhar_deteccao(img_rgb: np.ndarray, bbox: Tuple[int, int, int, int]) -> np.ndarray:
-    """Desenha caixa delimitadora verde sobre a imagem capturada/enviada."""
-    out = img_rgb.copy()
-    x, y, w, h = bbox
-    cv2.rectangle(out, (x, y), (x + w, y + h), (0, 220, 90), 3)
-    return out
-
-
-def main() -> None:
-    st.title("Identificador de Perfis - Perfisud")
-    st.caption("Comparação de contornos geométricos contra o catálogo de silhuetas.")
-
-    # Assinatura de estado para invalidar cache se arquivos mudarem
-    qtd_png = 0
-    if os.path.isdir(PASTA_SILHUETAS):
-        qtd_png = sum(1 for f in os.listdir(PASTA_SILHUETAS) if f.lower().endswith(".png"))
-    mtime_cat = os.path.getmtime(ARQUIVO_CATALOGO) if os.path.isfile(ARQUIVO_CATALOGO) else 0.0
-
-    base_catalogo, avisos = carregar_base_catalogo(
-        ARQUIVO_CATALOGO,
-        PASTA_SILHUETAS,
-        (qtd_png, mtime_cat),
-    )
-
-    for msg in avisos:
-        st.info(msg)
-
-    if not base_catalogo:
-        st.error(
-            "Não encontrei o 'catalogo.json' ou as imagens válidas na pasta 'silhuetas/'."
-        )
-        st.stop()
-
-    with st.sidebar:
-        st.header("Ajustes de captura e contorno")
-        fundo_escuro = st.checkbox(
-            "Fundo escuro / perfil claro",
-            value=False,
-            help="Marque apenas se a foto tiver fundo escuro uniforme e o perfil claro/iluminado.",
-        )
-        sensibilidade = st.slider(
-            "Limiar de brilho (threshold)",
-            min_value=20,
-            max_value=235,
-            value=135,
-            step=5,
-        )
-        fechar_linhas = st.checkbox(
-            "Fechar pequenas falhas no contorno",
-            value=True,
-        )
-        top_n = st.slider(
-            "Quantidade de resultados",
-            min_value=1,
-            max_value=12,
-            value=5,
-        )
-        st.markdown("---")
-        st.write(f"Perfis indexados: **{len(base_catalogo)}**")
-
-    col_esq, col_dir = st.columns([1.15, 1.0], gap="large")
-
-    img_capturada: Optional[np.ndarray] = None
-
-    with col_esq:
-        st.subheader("1. Enviar imagem ou usar câmera")
-        aba_upload, aba_camera = st.tabs(["Galeria / Arquivo", "Câmera"])
-
-        with aba_upload:
-            arquivo_up = st.file_uploader(
-                "Escolha uma foto ou desenho do perfil",
-                type=["png", "jpg", "jpeg", "webp"],
-            )
-            if arquivo_up is not None:
-                img_capturada = ler_imagem_rgb(arquivo_up)
-
-        with aba_camera:
-            foto_cam = st.camera_input("Capturar perfil pela câmera")
-            if foto_cam is not None:
-                img_capturada = ler_imagem_rgb(foto_cam)
-
-        if img_capturada is not None:
-            mascara_user = gerar_mascara_perfil(
-                img_capturada,
-                fundo_escuro=fundo_escuro,
-                sensibilidade=sensibilidade,
-                fechar_linhas=fechar_linhas,
-            )
-            feat_user = extrair_contorno_principal(mascara_user)
-
-            if feat_user is None:
-                st.warning("Não foi possível isolar um contorno nítido. Ajuste o limiar ou o fundo.")
-                st.image(img_capturada, caption="Imagem original", use_container_width=True)
-            else:
-                img_marcada = desenhar_deteccao(img_capturada, feat_user["bbox"])
-                st.image(img_marcada, caption="Contorno detectado", use_container_width=True)
-
-                c_mask, c_norm = st.columns(2)
-                with c_mask:
-                    st.image(mascara_user, caption="Máscara binária", use_container_width=True)
-                with c_norm:
-                    st.image(feat_user["canvas"], caption="Silhueta normalizada", use_container_width=True)
-
-    with col_dir:
-        st.subheader("2. Candidatos mais próximos")
-
-        if img_capturada is None:
-            st.write("Envie uma imagem ou tire uma foto à esquerda para comparar com o catálogo.")
-        elif feat_user is None:
-            st.write("Aguardando contorno válido na imagem de entrada.")
+        if fonte == "Câmera":
+            arquivo_foto = st.camera_input("Aponte para a ponta do perfil")
         else:
-            resultados = []
-            for cand in base_catalogo:
-                metricas = calcular_similaridade(feat_user, cand)
-                resultados.append({**cand, **metricas})
+            arquivo_foto = st.file_uploader("Escolha a foto", type=["jpg", "jpeg", "png", "webp"])
 
-            resultados.sort(key=lambda r: r["score"])
-            top_matches = resultados[:top_n]
+    if arquivo_foto is not None:
+        pil_img = Image.open(arquivo_foto).convert("RGB")
+        img_np = np.array(pil_img)
+        img_gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
 
-            for pos, item in enumerate(top_matches, start=1):
-                titulo = f"#{pos} — Código: {item['codigo']}"
-                if item["pagina"]:
-                    titulo += f" (Pág. {item['pagina']})"
+        contorno_foto, mascara_foto = extrair_maior_contorno(
+            img_gray, inverter=inverter_foto, preencher=True
+        )
 
+        with col2:
+            st.write("**Silhueta detectada:**")
+            visual = cv2.cvtColor(mascara_foto, cv2.COLOR_GRAY2RGB)
+            if contorno_foto is not None:
+                cv2.drawContours(visual, [contorno_foto], -1, (0, 255, 0), 3)
+            st.image(visual, use_container_width=True)
+
+        if contorno_foto is None:
+            st.warning("Não consegui isolar o perfil. Tente melhorar a iluminação ou o fundo.")
+        else:
+            contorno_foto_norm, area_foto = normalizar_contorno(contorno_foto)
+            _, (wf, hf), _ = cv2.minAreaRect(contorno_foto)
+            razao_foto = max(wf, hf) / (min(wf, hf) + 1e-5)
+
+            candidatos = []
+
+            for item in banco:
+                if linha_filtro != "TODAS" and str(item.get("linha", "")) != linha_filtro:
+                    continue
+
+                contorno_item_norm = item.get("contorno_norm")
+                if contorno_item_norm is None:
+                    continue
+
+                # 1. Diferença de forma
+                dist_forma = cv2.matchShapes(
+                    contorno_foto_norm,
+                    contorno_item_norm,
+                    cv2.CONTOURS_MATCH_I2,
+                    0.0,
+                )
+
+                # 2. Diferença de proporção
+                diff_razao = abs(razao_foto - item["razao_aspecto"])
+
+                # 3. Diferença de área normalizada
+                area_item = item.get("area_norm", 0.0)
+                diff_area = abs(area_foto - area_item) / max(area_foto, area_item, 1e-5)
+
+                # Score final
+                score = (dist_forma * 1.5) + (diff_razao * 0.3) + (diff_area * 0.2)
+
+                candidatos.append((score, item))
+
+            candidatos.sort(key=lambda x: x[0])
+
+            st.divider()
+            st.subheader(f"Top {qtd_resultados} mais parecidos")
+
+            for rank, (score, item) in enumerate(candidatos[:qtd_resultados], start=1):
                 with st.container(border=True):
-                    col_img, col_info = st.columns([0.45, 0.55])
-                    with col_img:
-                        img_ref = ler_imagem_rgb(item["caminho_imagem"])
-                        if img_ref is not None:
+                    c1, c2 = st.columns([1, 2])
+
+                    with c1:
+                        img_ref = item.get("imagem_resolvida", "")
+                        if img_ref and os.path.exists(img_ref):
                             st.image(img_ref, use_container_width=True)
-                    with col_info:
-                        st.markdown(f"**{titulo}**")
-                        if item["descricao"]:
-                            st.caption(item["descricao"])
-                        st.write(f"Score: `{item['score']:.4f}`")
-                        st.write(f"matchShapes: `{item['match_shapes']:.4f}`")
-                        st.write(f"Diferença de aspecto: `{item['diff_aspecto']:.2%}`")
-                        st.write(f"Diferença de área: `{item['diff_area']:.2%}`")
 
+                    with c2:
+                        st.markdown(f"### #{rank} — **{item.get('codigo', 'Sem código')}**")
+                        st.write(f"**Linha:** {item.get('linha', 'N/A')}")
+                        st.write(f"**Página:** {item.get('pagina', 'N/A')}")
+                        if item.get("peso_kg_m"):
+                            st.write(f"**Peso:** {item['peso_kg_m']} kg/m")
+                        st.caption(f"Diferença: {score:.4f} (quanto menor, melhor)")
 
-if __name__ == "__main__":
-    main()
+# ====================== ABA DE BUSCA ======================
+with aba_busca:
+    termo = st.text_input("Digite o código, linha ou palavra-chave:").strip().upper()
+
+    if termo:
+        filtrados = [
+            it
+            for it in banco
+            if termo in str(it.get("codigo", "")).upper()
+            or termo in str(it.get("linha", "")).upper()
+            or termo in str(it.get("descricao", "")).upper()
+        ]
+
+        st.write(f"**{len(filtrados)}** resultados encontrados:")
+
+        for it in filtrados[:40]:
+            with st.container(border=True):
+                c1, c2 = st.columns([1, 3])
+                with c1:
+                    img_ref = it.get("imagem_resolvida", "")
+                    if img_ref and os.path.exists(img_ref):
+                        st.image(img_ref, use_container_width=True)
+                with c2:
+                    st.markdown(f"**{it.get('codigo', '')}** — Página {it.get('pagina', '')}")
+                    st.write(f"Linha: {it.get('linha', 'N/A')}")
+                    if it.get("peso_kg_m"):
+                        st.write(f"Peso: {it['peso_kg_m']} kg/m")
+                    if it.get("descricao"):
+                        st.caption(it["descricao"])
