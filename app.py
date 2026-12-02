@@ -69,6 +69,21 @@ def resolver_caminho_imagem(caminho_raw: str) -> str:
     return ""
 
 
+def recortar_foco(img_rgb, foco_pct=75):
+    """Recorta uma janela central de foco para ignorar chão, parede e bordas."""
+    if foco_pct >= 100:
+        return img_rgb
+
+    h, w = img_rgb.shape[:2]
+    fator = max(20, min(100, foco_pct)) / 100.0
+    novo_w = max(10, int(round(w * fator)))
+    novo_h = max(10, int(round(h * fator)))
+
+    x1 = (w - novo_w) // 2
+    y1 = (h - novo_h) // 2
+    return img_rgb[y1 : y1 + novo_h, x1 : x1 + novo_w]
+
+
 def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
     """
     Extrai o contorno externo da peça (evita pegar só o buraco interno).
@@ -94,11 +109,9 @@ def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
             8,
         )
 
-    # Fecha pequenas falhas
     kernel = np.ones((5, 5), np.uint8)
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
 
-    # Pega apenas contornos externos
     contornos, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     if not contornos:
@@ -106,11 +119,9 @@ def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
 
     maior = max(contornos, key=cv2.contourArea)
 
-    # Ignora contornos muito pequenos
     if cv2.contourArea(maior) < 200:
         return None, thresh
 
-    # Preenche a silhueta e centraliza em quadro fixo com margem
     if preencher:
         h, w = thresh.shape
         mascara = np.zeros((h, w), dtype=np.uint8)
@@ -230,6 +241,7 @@ with st.sidebar:
     inverter_foto = modo_fundo.startswith("Perfil escuro")
 
     qtd_resultados = st.slider("Quantos resultados mostrar", 3, 10, 5)
+    area_foco = st.slider("Área de foco (%)", 30, 100, 75, step=5)
 
 aba_camera, aba_busca = st.tabs(["Identificar por Foto", "Busca por Código"])
 
@@ -248,21 +260,23 @@ with aba_camera:
     if arquivo_foto is not None:
         pil_img = Image.open(arquivo_foto).convert("RGB")
         img_np = np.array(pil_img)
-        img_gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+        img_foco = recortar_foco(img_np, area_foco)
+        img_gray = cv2.cvtColor(img_foco, cv2.COLOR_RGB2GRAY)
 
         contorno_foto, mascara_foto = extrair_maior_contorno(
             img_gray, inverter=inverter_foto, preencher=True
         )
 
         with col2:
-            st.write("**Silhueta detectada:**")
-            visual = cv2.cvtColor(mascara_foto, cv2.COLOR_GRAY2RGB)
+            st.write("**Área focada e contorno detectado:**")
+            visual_foco = img_foco.copy()
             if contorno_foto is not None:
-                cv2.drawContours(visual, [contorno_foto], -1, (0, 255, 0), 3)
-            st.image(visual, use_container_width=True)
+                cv2.drawContours(visual_foco, [contorno_foto], -1, (0, 255, 0), 3)
+            st.image(visual_foco, use_container_width=True)
+            st.image(mascara_foto, caption="Máscara usada na comparação", use_container_width=True)
 
         if contorno_foto is None:
-            st.warning("Não consegui isolar o perfil. Tente melhorar a iluminação ou o fundo.")
+            st.warning("Não consegui isolar o perfil. Ajuste a área de foco, iluminação ou fundo.")
         else:
             contorno_foto_norm, area_foto = normalizar_contorno(contorno_foto)
             _, (wf, hf), _ = cv2.minAreaRect(contorno_foto)
@@ -278,7 +292,6 @@ with aba_camera:
                 if contorno_item_norm is None:
                     continue
 
-                # 1. Diferença de forma
                 dist_forma = cv2.matchShapes(
                     contorno_foto_norm,
                     contorno_item_norm,
@@ -286,14 +299,11 @@ with aba_camera:
                     0.0,
                 )
 
-                # 2. Diferença de proporção
                 diff_razao = abs(razao_foto - item["razao_aspecto"])
 
-                # 3. Diferença de área normalizada
                 area_item = item.get("area_norm", 0.0)
                 diff_area = abs(area_foto - area_item) / max(area_foto, area_item, 1e-5)
 
-                # Score final
                 score = (dist_forma * 1.5) + (diff_razao * 0.3) + (diff_area * 0.2)
 
                 candidatos.append((score, item))
