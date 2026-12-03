@@ -69,19 +69,28 @@ def resolver_caminho_imagem(caminho_raw: str) -> str:
     return ""
 
 
-def recortar_foco(img_rgb, foco_pct=75):
-    """Recorta uma janela central de foco para ignorar chão, parede e bordas."""
-    if foco_pct >= 100:
-        return img_rgb
-
+def recortar_manual(
+    img_rgb: np.ndarray,
+    centro_x_pct: int = 50,
+    centro_y_pct: int = 50,
+    largura_pct: int = 80,
+    altura_pct: int = 80,
+):
+    """Recorta uma caixa manual ajustável e devolve (recorte_rgb, (x1, y1, x2, y2))."""
     h, w = img_rgb.shape[:2]
-    fator = max(20, min(100, foco_pct)) / 100.0
-    novo_w = max(10, int(round(w * fator)))
-    novo_h = max(10, int(round(h * fator)))
 
-    x1 = (w - novo_w) // 2
-    y1 = (h - novo_h) // 2
-    return img_rgb[y1 : y1 + novo_h, x1 : x1 + novo_w]
+    rec_w = max(20, min(w, int(round(w * (largura_pct / 100.0)))))
+    rec_h = max(20, min(h, int(round(h * (altura_pct / 100.0)))))
+
+    cx = int(round(w * (centro_x_pct / 100.0)))
+    cy = int(round(h * (centro_y_pct / 100.0)))
+
+    x1 = max(0, min(w - rec_w, cx - rec_w // 2))
+    y1 = max(0, min(h - rec_h, cy - rec_h // 2))
+    x2 = min(w, x1 + rec_w)
+    y2 = min(h, y1 + rec_h)
+
+    return img_rgb[y1:y2, x1:x2], (x1, y1, x2, y2)
 
 
 def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
@@ -241,7 +250,12 @@ with st.sidebar:
     inverter_foto = modo_fundo.startswith("Perfil escuro")
 
     qtd_resultados = st.slider("Quantos resultados mostrar", 3, 10, 5)
-    area_foco = st.slider("Área de foco (%)", 30, 100, 75, step=5)
+
+    st.subheader("Área de corte manual")
+    largura_corte = st.slider("Largura do corte (%)", 20, 100, 80, step=5)
+    altura_corte = st.slider("Altura do corte (%)", 20, 100, 80, step=5)
+    pos_x_corte = st.slider("Posição horizontal X (%)", 10, 90, 50, step=5)
+    pos_y_corte = st.slider("Posição vertical Y (%)", 10, 90, 50, step=5)
 
 aba_camera, aba_busca = st.tabs(["Identificar por Foto", "Busca por Código"])
 
@@ -260,23 +274,35 @@ with aba_camera:
     if arquivo_foto is not None:
         pil_img = Image.open(arquivo_foto).convert("RGB")
         img_np = np.array(pil_img)
-        img_foco = recortar_foco(img_np, area_foco)
-        img_gray = cv2.cvtColor(img_foco, cv2.COLOR_RGB2GRAY)
+
+        img_recorte, (x1, y1, x2, y2) = recortar_manual(
+            img_np,
+            centro_x_pct=pos_x_corte,
+            centro_y_pct=pos_y_corte,
+            largura_pct=largura_corte,
+            altura_pct=altura_corte,
+        )
+        img_gray = cv2.cvtColor(img_recorte, cv2.COLOR_RGB2GRAY)
 
         contorno_foto, mascara_foto = extrair_maior_contorno(
             img_gray, inverter=inverter_foto, preencher=True
         )
 
+        with col1:
+            foto_com_caixa = img_np.copy()
+            cv2.rectangle(foto_com_caixa, (x1, y1), (x2, y2), (255, 200, 0), 4)
+            st.image(foto_com_caixa, caption="Caixa de corte na foto", use_container_width=True)
+
         with col2:
-            st.write("**Área focada e contorno detectado:**")
-            visual_foco = img_foco.copy()
+            st.write("**Área recortada e contorno detectado:**")
+            visual_recorte = img_recorte.copy()
             if contorno_foto is not None:
-                cv2.drawContours(visual_foco, [contorno_foto], -1, (0, 255, 0), 3)
-            st.image(visual_foco, use_container_width=True)
+                cv2.drawContours(visual_recorte, [contorno_foto], -1, (0, 255, 0), 3)
+            st.image(visual_recorte, use_container_width=True)
             st.image(mascara_foto, caption="Máscara usada na comparação", use_container_width=True)
 
         if contorno_foto is None:
-            st.warning("Não consegui isolar o perfil. Ajuste a área de foco, iluminação ou fundo.")
+            st.warning("Não consegui isolar o perfil. Ajuste a caixa de corte, iluminação ou fundo.")
         else:
             contorno_foto_norm, area_foto = normalizar_contorno(contorno_foto)
             _, (wf, hf), _ = cv2.minAreaRect(contorno_foto)
