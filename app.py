@@ -93,6 +93,43 @@ def recortar_manual(
     return img_rgb[y1:y2, x1:x2], (x1, y1, x2, y2)
 
 
+def remover_fundo_simples(
+    img_rgb: np.ndarray,
+    tipo_fundo: str = "Fundo claro",
+    tolerancia: int = 35,
+) -> np.ndarray:
+    """Remove fundo claro ou escuro da imagem, deixando o perfil sobre fundo neutro limpo."""
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    if tipo_fundo == "Fundo claro":
+        # Pixels mais escuros que (255 - tolerancia) viram objeto; o resto vira fundo branco
+        corte = max(10, 255 - tolerancia)
+        mascara_obj = (blur < corte).astype(np.uint8) * 255
+        fundo_cor = np.full_like(img_rgb, 255)
+    else:
+        # Pixels mais claros que tolerancia viram objeto; o resto vira fundo preto
+        corte = min(245, tolerancia)
+        mascara_obj = (blur > corte).astype(np.uint8) * 255
+        fundo_cor = np.zeros_like(img_rgb)
+
+    kernel = np.ones((5, 5), np.uint8)
+    mascara_obj = cv2.morphologyEx(mascara_obj, cv2.MORPH_OPEN, kernel, iterations=1)
+    mascara_obj = cv2.morphologyEx(mascara_obj, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    # Mantém apenas o maior componente conectado se existir
+    contornos, _ = cv2.findContours(mascara_obj, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contornos:
+        maior = max(contornos, key=cv2.contourArea)
+        if cv2.contourArea(maior) > 150:
+            mascara_limpa = np.zeros_like(mascara_obj)
+            cv2.drawContours(mascara_limpa, [maior], -1, 255, thickness=-1)
+            mascara_obj = mascara_limpa
+
+    alpha = (mascara_obj > 0)[:, :, None]
+    return np.where(alpha, img_rgb, fundo_cor)
+
+
 def extrair_maior_contorno(img_gray, inverter=True, preencher=True):
     """
     Extrai o contorno externo da peça (evita pegar só o buraco interno).
@@ -257,6 +294,23 @@ with st.sidebar:
     pos_x_corte = st.slider("Posição horizontal X (%)", 10, 90, 50, step=5)
     pos_y_corte = st.slider("Posição vertical Y (%)", 10, 90, 50, step=5)
 
+    st.subheader("Remoção de fundo")
+    tirar_fundo = st.checkbox("Limpar fundo automaticamente", value=False)
+    tipo_fundo_limpeza = st.radio(
+        "Fundo a remover:",
+        ["Fundo claro", "Fundo escuro"],
+        index=0,
+        disabled=not tirar_fundo,
+    )
+    tolerancia_fundo = st.slider(
+        "Tolerância de fundo",
+        min_value=10,
+        max_value=120,
+        value=35,
+        step=5,
+        disabled=not tirar_fundo,
+    )
+
 aba_camera, aba_busca = st.tabs(["Identificar por Foto", "Busca por Código"])
 
 # ====================== ABA DE FOTO ======================
@@ -282,7 +336,16 @@ with aba_camera:
             largura_pct=largura_corte,
             altura_pct=altura_corte,
         )
-        img_gray = cv2.cvtColor(img_recorte, cv2.COLOR_RGB2GRAY)
+
+        img_processada = img_recorte.copy()
+        if tirar_fundo:
+            img_processada = remover_fundo_simples(
+                img_processada,
+                tipo_fundo=tipo_fundo_limpeza,
+                tolerancia=tolerancia_fundo,
+            )
+
+        img_gray = cv2.cvtColor(img_processada, cv2.COLOR_RGB2GRAY)
 
         contorno_foto, mascara_foto = extrair_maior_contorno(
             img_gray, inverter=inverter_foto, preencher=True
@@ -294,15 +357,15 @@ with aba_camera:
             st.image(foto_com_caixa, caption="Caixa de corte na foto", use_container_width=True)
 
         with col2:
-            st.write("**Área recortada e contorno detectado:**")
-            visual_recorte = img_recorte.copy()
+            st.write("**Imagem tratada e contorno detectado:**")
+            visual_recorte = img_processada.copy()
             if contorno_foto is not None:
                 cv2.drawContours(visual_recorte, [contorno_foto], -1, (0, 255, 0), 3)
             st.image(visual_recorte, use_container_width=True)
             st.image(mascara_foto, caption="Máscara usada na comparação", use_container_width=True)
 
         if contorno_foto is None:
-            st.warning("Não consegui isolar o perfil. Ajuste a caixa de corte, iluminação ou fundo.")
+            st.warning("Não consegui isolar o perfil. Ajuste a caixa de corte, remoção de fundo ou iluminação.")
         else:
             contorno_foto_norm, area_foto = normalizar_contorno(contorno_foto)
             _, (wf, hf), _ = cv2.minAreaRect(contorno_foto)
